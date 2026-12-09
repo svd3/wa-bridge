@@ -20,8 +20,7 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runSession, type ChatContext } from "./session";
-import { startSayServer } from "./say-server";
-import { routeForMessage, routeForRun, stripTag, type Route } from "./route";
+import { isOption, startToolServer } from "./say-server";
 import { BRIDGE_DIR, HISTORY_FILE, RUNS_DIR, STATE_DIR, appendHistory, ensureStateDirs, isConfigured, listens, loadConfig, readHistory, type HistoryEntry } from "./shared";
 import { DisconnectReason, chatName as knownChatName, createSocket, fetchGroups, isGroupJid, isIgnoredJid, jidNormalizedUser, printQr, type Socket, type WAMessage } from "./wa";
 
@@ -76,6 +75,9 @@ interface Incoming {
   fromName: string;
   text: string;
   at: string;
+  /** The message's own WhatsApp address and author, needed to react to it. */
+  remoteJid?: string;
+  participant?: string;
 }
 interface DoneLine { id: string; at: string }
 
@@ -131,26 +133,52 @@ const writeSync = (): void => {
 const syncFloor = (readSync() ?? Date.now() / 1000) - SYNC_OVERLAP_S;
 const oldestAccepted = (): number => Math.max(syncFloor, (Date.now() - RETENTION_MS + 60 * 60_000) / 1000);
 
-// ─── routing ────────────────────────────────────────────────────────
-interface RunState { chat: ChatContext; route: Route | null }
+// ─── the session's tools (mcp.ts → tool server → here) ──────────────
+interface RunState { chat: ChatContext; batch: Incoming[] }
 let current: RunState | null = null;
 
-async function deliver(text: string): Promise<void> {
-  if (!current) throw new Error("no run in progress");
-  const { chat } = current;
-  if (current.route === null) current.route = routeForRun(text, config.mode === "send");
-  if (routeForMessage(current.route, text) === "notes") {
-    await send(notesJid(), `↪ ${chat.name}\n${text}`);
-    appendHistory({ at: new Date().toISOString(), who: "claude", text, chat: chat.key });
-    return;
-  }
-  const clean = stripTag(text);
-  await send(chat.key, clean);
-  appendHistory({ at: new Date().toISOString(), who: "claude", text: clean, chat: chat.key });
-  await send(notesJid(), `↪ ${chat.name} [sent]\n${clean}`);
+const quote = (text: string): string => `"${text.length > 60 ? `${text.slice(0, 57)}…` : text}"`;
+const now = (): string => new Date().toISOString();
+
+function run(): RunState {
+  if (!current) throw new Error("no batch in progress");
+  return current;
 }
 
-const sayServer = startSayServer(config.port, deliver);
+async function draft(text: string, note?: string): Promise<string> {
+  const { chat } = run();
+  await send(notesJid(), `↪ ${chat.name} [draft]\n${text}${note ? `\n\nfor you: ${note}` : ""}`);
+  appendHistory({ at: now(), who: "claude", text: `(draft) ${text}`, chat: chat.key });
+  return "drafted to the owner's own chat";
+}
+
+async function sendReply(text: string): Promise<string> {
+  const { chat } = run();
+  if (config.mode === "drafts") return `${await draft(text)} (drafts mode: nothing is sent directly)`;
+  if (isOption(text)) return `${await draft(text)} (options are always drafts)`;
+  await send(chat.key, text);
+  appendHistory({ at: now(), who: "claude", text, chat: chat.key });
+  await send(notesJid(), `↪ ${chat.name} [sent]\n${text}`);
+  return "sent";
+}
+
+async function react(ref: number, emoji: string): Promise<string> {
+  const { chat, batch } = run();
+  const m = batch[ref - 1];
+  if (!m) throw new Error(`no message #${ref} in this batch (1–${batch.length})`);
+  if (config.mode === "drafts") {
+    await send(notesJid(), `↪ ${chat.name} [suggested reaction]\nreact ${emoji} to ${m.fromName}: ${quote(m.text)}`);
+    return "suggested to the owner (drafts mode)";
+  }
+  if (!sock) throw new Error("WhatsApp not connected");
+  const remoteJid = m.remoteJid ?? m.chat;
+  await sock.sendMessage(remoteJid, { react: { text: emoji, key: { remoteJid, id: m.id, fromMe: false, participant: m.participant } } });
+  appendHistory({ at: now(), who: "claude", text: `(reacted ${emoji} to ${quote(m.text)})`, chat: chat.key });
+  await send(notesJid(), `↪ ${chat.name} [reacted ${emoji}] to ${m.fromName}: ${quote(m.text)}`);
+  return "reacted";
+}
+
+const tools = startToolServer(config.port, { send: sendReply, draft, react });
 
 // ─── batching: per chat, one run at a time ──────────────────────────
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -182,17 +210,18 @@ async function work(): Promise<void> {
 async function runBatch(batch: Incoming[]): Promise<void> {
   const first = batch[0];
   const chat: ChatContext = { key: first.chat, name: first.chatName, isGroup: first.isGroup };
-  const entries: HistoryEntry[] = batch.map((m) => ({ at: m.at, who: "sender", text: m.text, chat: m.chat, name: m.fromName }));
-  sayServer.reset();
-  current = { chat, route: null };
+  const entries: HistoryEntry[] = batch.map((m, i) => ({ at: m.at, who: "sender", text: m.text, chat: m.chat, name: m.fromName, ref: i + 1 }));
+  tools.reset();
+  current = { chat, batch };
   log(`starting session for ${chat.name}: ${batch.length} message(s)`);
   try {
     const result = await runSession(entries, config, chat);
-    log(`${chat.name}: session ${result.resumed ? "resumed" : "new"}, ${Math.round(result.durationMs / 1000)}s, api-equiv $${result.costUsd ?? "?"}, said ${sayServer.count()}, decision=${sayServer.decision() ?? (/^\s*\[skip\]/.test(result.text) ? "skip" : "none")}, log ${result.logPath}`);
-    const skipped = sayServer.count() === 0 && /^\s*\[skip\]/.test(result.text);
-    if (sayServer.count() === 0 && !skipped) {
+    const t = tools.tally();
+    const skipped = !tools.acted() && /^\s*\[skip\]/.test(result.text);
+    log(`${chat.name}: session ${result.resumed ? "resumed" : "new"}, ${Math.round(result.durationMs / 1000)}s, api-equiv $${result.costUsd ?? "?"}, sent ${t.sent}, drafted ${t.drafted}, reacted ${t.reacted}${skipped ? ", skipped" : ""}, log ${result.logPath}`);
+    if (!tools.acted() && !skipped) {
       const fallback = result.text.trim() || `(session exited ${result.exitCode} with no output; see ${result.logPath})`;
-      await send(notesJid(), `↪ ${chat.name}\n[bridge fallback, session did not call say]\n${fallback}`);
+      await send(notesJid(), `↪ ${chat.name} [bridge fallback: the session used no tool]\n${fallback}`);
     }
   } catch (error) {
     log("session failed:", error);
@@ -247,7 +276,7 @@ function onMessage(message: WAMessage): void {
   const chatName = chosen ?? knownChatName(chat) ?? (isGroup ? "a group" : (message.pushName ?? chat.split("@")[0]));
   const fromNumber = (key.participantPn ?? key.participant ?? chat).split("@")[0];
   const fromName = isGroup ? (message.pushName ?? fromNumber) : chatName;
-  const incoming: Incoming = { id, chat, chatName, isGroup, fromName, text, at };
+  const incoming: Incoming = { id, chat, chatName, isGroup, fromName, text, at, remoteJid: remote, participant: key.participant ?? undefined };
 
   appendFileSync(QUEUE, JSON.stringify(incoming) + "\n"); // on disk before anything else
   seen.add(id);
@@ -298,11 +327,11 @@ async function connect(): Promise<void> {
 }
 
 process.on("SIGINT", () => {
-  sayServer.stop();
+  tools.stop();
   process.exit(0);
 });
 process.on("SIGTERM", () => {
-  sayServer.stop();
+  tools.stop();
   process.exit(0);
 });
 

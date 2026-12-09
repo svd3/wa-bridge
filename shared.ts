@@ -125,6 +125,8 @@ export interface HistoryEntry {
   chat: string;
   /** Who wrote it (the sender's name, or the owner's). */
   name?: string;
+  /** Short number for a message in the current batch, so the session can react to it. */
+  ref?: number;
 }
 
 export function ensureStateDirs(): void {
@@ -154,5 +156,5 @@ export function stamp(date: Date): string {
 
 export function formatLine(entry: HistoryEntry, ownerName: string): string {
   const who = entry.who === "me" ? ownerName : entry.who === "claude" ? "bridge reply" : (entry.name ?? "them");
-  return `${who} [${stamp(new Date(entry.at))}]: ${entry.text}`;
+  return `${entry.ref ? `[#${entry.ref}] ` : ""}${who} [${stamp(new Date(entry.at))}]: ${entry.text}`;
 }

@@ -73,7 +73,7 @@ function chooseChats(sock: Socket): ListenConfig {
   say(`
 Add chats, a line at a time; press Enter on an empty line when done.
   numbers from the list   1, 4, 12   or   1 4 12
-  part of a chat's name   seconddesk
+  part of a chat's name   family
   a phone number          +1 555 123 4567
   dms / groups / all      every direct chat / every group / both`);
 

@@ -53,20 +53,31 @@ export interface SessionResult {
   logPath: string;
 }
 
+const WHATSAPP_TOOLS = ["mcp__whatsapp__send_message", "mcp__whatsapp__draft_message", "mcp__whatsapp__react"];
+
 function allowedTools(config: BridgeConfig): string[] {
-  return ["Read", "Grep", "Glob", `Bash(bun ${BRIDGE_DIR}/say.ts:*)`, ...config.extraTools];
+  return ["Read", "Grep", "Glob", ...WHATSAPP_TOOLS, ...config.extraTools];
+}
+
+/** The session's only MCP server: the WhatsApp tools in mcp.ts. */
+function mcpConfig(config: BridgeConfig): string {
+  return JSON.stringify({
+    mcpServers: {
+      whatsapp: { command: process.execPath, args: [join(BRIDGE_DIR, "mcp.ts")], env: { WA_BRIDGE_PORT: String(config.port) } },
+    },
+  });
 }
 
 /** playbook.md with the owner's name and paths filled in, plus the private playbook.local.md if present. */
 function writeSystemPrompt(config: BridgeConfig): string {
   const fill = (text: string): string =>
-    text.replaceAll("{{OWNER}}", config.ownerName).replaceAll("{{SAY}}", `bun ${BRIDGE_DIR}/say.ts`);
+    text.replaceAll("{{OWNER}}", config.ownerName);
   const parts = [fill(readFileSync(join(BRIDGE_DIR, "playbook.md"), "utf8"))];
   const local = join(BRIDGE_DIR, "playbook.local.md");
   if (existsSync(local)) parts.push(fill(readFileSync(local, "utf8")));
   parts.push(config.mode === "drafts"
-    ? "Send mode: drafts only. Every reply goes to the owner's own chat, whatever the tag."
-    : "Send mode: replies tagged [send] go straight to the chat; [draft] replies go to the owner's own chat.");
+    ? "Mode: drafts only. send_message and react are turned into drafts and suggestions for the owner; choose them as if they would really go out."
+    : "Mode: send. send_message and react really go out to the chat; draft_message goes to the owner's own chat.");
   ensureStateDirs();
   writeFileSync(SYSTEM_PROMPT_FILE, parts.join("\n\n"));
   return SYSTEM_PROMPT_FILE;
@@ -103,7 +114,7 @@ export function buildPrompt(batch: HistoryEntry[], config: BridgeConfig, chat: C
   }
   lines.push(
     "",
-    `Earlier turns in this session may be about other chats; answer only these new messages, in this chat. Your reply must be sent with ${"`"}bun ${BRIDGE_DIR}/say.ts${"`"}; this turn's final text is only a log.`,
+    `Earlier turns in this session may be about other chats; answer only these new messages, in this chat. Act only through the whatsapp tools (send_message, draft_message, react); this turn's final text is only a log.`,
   );
   return lines.join("\n");
 }
@@ -146,6 +157,9 @@ async function runOnce(
       "json",
       "--append-system-prompt-file",
       writeSystemPrompt(config),
+      "--mcp-config",
+      mcpConfig(config),
+      "--strict-mcp-config",
       "--allowedTools",
       ...allowedTools(config),
       "--disallowedTools",

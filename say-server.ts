@@ -1,48 +1,69 @@
-import { tagOf } from "./route";
-
 /**
- * Local HTTP endpoint that say.ts posts to. Whoever holds the WhatsApp link
- * (listen.ts) or stands in for it (dry-run.ts) provides the `send` function.
+ * Local HTTP endpoint behind the session's MCP tools (mcp.ts). Whoever holds
+ * the WhatsApp link (listen.ts) or stands in for it (dry-run.ts) provides the
+ * actions; each returns a short result the session sees.
+ *   POST /send  {text}
+ *   POST /draft {text, note?}
+ *   POST /react {ref, emoji}
  */
-export interface SayServer {
-  /** Number of messages sent since the last reset. */
-  count: () => number;
-  /** Decision tag from the first message of this run, if the session gave one. */
-  decision: () => string | null;
+export interface Actions {
+  send: (text: string) => Promise<string>;
+  draft: (text: string, note?: string) => Promise<string>;
+  react: (ref: number, emoji: string) => Promise<string>;
+}
+
+export interface Tally {
+  sent: number;
+  drafted: number;
+  reacted: number;
+}
+
+export interface ToolServer {
+  tally: () => Tally;
+  /** Anything reached WhatsApp or the owner this run. */
+  acted: () => boolean;
   reset: () => void;
   stop: () => void;
 }
 
-export function startSayServer(port: number, send: (text: string) => Promise<void>): SayServer {
-  let count = 0;
-  let decision: string | null = null;
+export function startToolServer(port: number, actions: Actions): ToolServer {
+  let tally: Tally = { sent: 0, drafted: 0, reacted: 0 };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
     async fetch(request) {
-      if (request.method !== "POST" || new URL(request.url).pathname !== "/say") {
-        return new Response("not found", { status: 404 });
-      }
-      const body = (await request.json().catch(() => ({}))) as { text?: string };
-      const text = body.text?.trim();
-      if (!text) return new Response("text required", { status: 400 });
+      const action = new URL(request.url).pathname.slice(1);
+      if (request.method !== "POST") return new Response("not found", { status: 404 });
+      const body = (await request.json().catch(() => ({}))) as { text?: string; note?: string; ref?: number; emoji?: string };
       try {
-        await send(text);
-        if (count === 0) decision = tagOf(text);
-        count += 1;
-        return new Response("ok");
+        if (action === "send" && body.text?.trim()) {
+          const result = await actions.send(body.text.trim());
+          if (result.startsWith("sent")) tally.sent += 1; else tally.drafted += 1;
+          return new Response(result);
+        }
+        if (action === "draft" && body.text?.trim()) {
+          const result = await actions.draft(body.text.trim(), body.note?.trim() || undefined);
+          tally.drafted += 1;
+          return new Response(result);
+        }
+        if (action === "react" && body.ref && body.emoji?.trim()) {
+          const result = await actions.react(body.ref, body.emoji.trim());
+          tally.reacted += 1;
+          return new Response(result);
+        }
+        return new Response(`bad request for ${action}`, { status: 400 });
       } catch (error) {
-        return new Response(error instanceof Error ? error.message : String(error), { status: 500 });
+        return new Response(error instanceof Error ? error.message : String(error), { status: 400 });
       }
     },
   });
   return {
-    count: () => count,
-    decision: () => decision,
-    reset: () => {
-      count = 0;
-      decision = null;
-    },
+    tally: () => tally,
+    acted: () => tally.sent + tally.drafted + tally.reacted > 0,
+    reset: () => { tally = { sent: 0, drafted: 0, reacted: 0 }; },
     stop: () => server.stop(true),
   };
 }
+
+/** Options are the owner's to choose; they never go out directly. */
+export const isOption = (text: string): boolean => /^\s*option\s*\d+\s*[:.)-]/i.test(text);
