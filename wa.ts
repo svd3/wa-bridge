@@ -9,7 +9,6 @@ import makeWASocket, {
   useMultiFileAuthState,
   type WAMessage,
 } from "@whiskeysockets/baileys";
-import pino from "pino";
 import qrcode from "qrcode-terminal";
 import { AUTH_DIR, readChats, writeChats, type ChatInfo } from "./shared";
 
@@ -22,7 +21,7 @@ export async function createSocket(onQr: (qr: string) => void): Promise<Socket> 
   const sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: "silent" }),
+    logger: refusalLogger,
     printQRInTerminal: false,
     browser: ["wa-bridge", "Desktop", "1.0"],
     syncFullHistory: false,
@@ -33,6 +32,36 @@ export async function createSocket(onQr: (qr: string) => void): Promise<Socket> 
   trackChats(sock);
   return sock;
 }
+
+/**
+ * Baileys' logger, used only to name a request WhatsApp refuses. At "trace" Baileys hands over every
+ * frame as text; the last ones sent are kept by id, and an error reply is logged beside the request it
+ * answers. The error Baileys throws for it names neither. Nothing else Baileys logs is printed.
+ */
+const SENT_KEPT = 300;
+const FRAME_CHARS = 800;
+const sent = new Map<string, string>();
+const idOf = (xml: string): string | undefined => /^<[^>]*?\bid='([^']+)'/.exec(xml)?.[1];
+const clip = (xml: string): string => (xml.length > FRAME_CHARS ? `${xml.slice(0, FRAME_CHARS)}…` : xml);
+
+function onFrame(entry: unknown): void {
+  const { xml, msg } = (entry ?? {}) as { xml?: unknown; msg?: unknown };
+  if (typeof xml !== "string") return;
+  const id = idOf(xml);
+  if (msg === "xml send") {
+    if (!id) return;
+    sent.set(id, clip(xml));
+    if (sent.size > SENT_KEPT) sent.delete(sent.keys().next().value as string);
+    return;
+  }
+  if (msg !== "recv xml" || !/^<iq [^>]*\btype='error'/.test(xml)) return;
+  const request = id ? sent.get(id) : undefined;
+  console.error(`[wa-bridge ${new Date().toLocaleString()}] WhatsApp refused a request.\nrequest: ${request ?? "(not kept)"}\nreply: ${clip(xml)}`);
+}
+
+const quiet = (): void => undefined;
+type BaileysLogger = NonNullable<Parameters<typeof makeWASocket>[0]["logger"]>;
+const refusalLogger: BaileysLogger = { level: "trace", child: () => refusalLogger, trace: onFrame, debug: quiet, info: quiet, warn: quiet, error: quiet };
 
 export function printQr(qr: string): void {
   console.error("\nScan this in WhatsApp → Settings → Linked devices → Link a device:\n");

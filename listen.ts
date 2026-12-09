@@ -372,6 +372,11 @@ async function connect(): Promise<void> {
   });
 }
 
+// Baileys makes requests of its own that nothing here awaits; one refused by WhatsApp must not end the process.
+process.on("unhandledRejection", (reason) => {
+  log("unhandled rejection (kept running):", reason);
+});
+
 process.on("SIGINT", () => {
   tools.stop();
   process.exit(0);
