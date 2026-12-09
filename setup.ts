@@ -25,7 +25,7 @@ function ask(question: string, fallback = ""): string {
 
 // ─── 1. link the phone ──────────────────────────────────────────────
 async function link(): Promise<Socket> {
-  say("\nStep 1 of 4: link WhatsApp");
+  say("\nStep 1 of 5: link WhatsApp");
   for (;;) {
     const sock = await createSocket(printQr);
     const outcome = await new Promise<"open" | "restart" | "logged-out">((done) => {
@@ -63,7 +63,7 @@ function chooseChats(sock: Socket): ListenConfig {
   const options = [...groups, ...dms.slice(0, 30)];
   const searchable = [...groups, ...dms];
 
-  say("\nStep 3 of 4: which chats should it answer?");
+  say("\nStep 3 of 5: which chats should it answer?");
   let section = "";
   options.forEach(([jid, name], i) => {
     const heading = jid.endsWith("@g.us") ? `Groups (${groups.length})` : "Direct chats (30 most recent; search for others by name)";
@@ -128,7 +128,7 @@ Add chats, a line at a time; press Enter on an empty line when done.
 // ─── 4. send mode ───────────────────────────────────────────────────
 function chooseMode(): "drafts" | "send" {
   say(`
-Step 4 of 4: how should replies go out?
+Step 4 of 5: how should replies go out?
   1. Drafts only: every reply comes to your own "message yourself" chat; you forward what you like.
   2. Send when clear: plain, factual replies go straight to the chat. Anything
      uncertain, personal, or needing your decision still comes to you as a draft.`);
@@ -188,13 +188,28 @@ function installService(): void {
 say("wa-bridge setup: answers your WhatsApp messages with Claude Code.");
 if (!claudeDir()) say("\nNote: the `claude` command was not found. Install Claude Code and log in before starting the bridge.");
 
+// ─── 5. sessions ────────────────────────────────────────────────────
+function chooseSessions(): "shared" | "per-chat" {
+  say(`
+Step 5 of 5: Claude sessions
+  1. One shared session: every chat is answered in one Claude session, in order.
+     It can connect things across chats; your Claude chat list gets one entry.
+  2. One session per chat: each direct chat and group gets its own session,
+     so nothing from one chat is ever in another's context.`);
+  for (;;) {
+    const pick = ask("Choose 1 or 2:", existing.sessions === "per-chat" ? "2" : "1");
+    if (pick === "1") return "shared";
+    if (pick === "2") return "per-chat";
+  }
+}
+
 const sock = await link();
 say("Reading your chats…");
 await Bun.sleep(existing.listen ? 1_500 : 8_000); // a fresh link delivers recent chats shortly after opening
 await fetchGroups(sock).catch(() => undefined);
 flushChats();
 
-say("\nStep 2 of 4: about you");
+say("\nStep 2 of 5: about you");
 const ownerName = ask("Your name (replies are written as you):", existing.ownerName ?? sock.user?.name ?? "");
 let workDir = "";
 for (;;) {
@@ -205,7 +220,8 @@ for (;;) {
 
 const listen = chooseChats(sock);
 const mode = chooseMode();
-saveConfig({ ownerName, workDir, listen, mode });
+const sessions = chooseSessions();
+saveConfig({ ownerName, workDir, listen, mode, sessions });
 sock.end(undefined);
 flushChats();
 say(`\nSaved ${join(BRIDGE_DIR, "config.json")}.`);

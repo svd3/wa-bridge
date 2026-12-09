@@ -9,8 +9,8 @@ when the reply is clear.
 chosen chats → WhatsApp → listen.ts (queue, short quiet wait per chat)
                                │ one batch at a time, in order
                                ▼
-                 one long-running `claude -p` session (playbook.md)
-                               │ say.ts
+                 long-running `claude -p` session (playbook.md)
+                               │ MCP tools: send_message, draft_message, react
                                ▼
             your "message yourself" chat   (or the chat itself, in send mode)
 ```
@@ -31,21 +31,23 @@ The wizard:
 2. asks your name and the folder Claude works in (its files and `CLAUDE.md` are what it knows);
 3. lists your groups and recent chats: pick by number, add phone numbers, or say `dms`, `groups`, `all`;
 4. asks how replies go out: **drafts only**, or **send when clear**;
-5. saves `config.json` and, on macOS, installs a background service that starts at login.
+5. asks for **one shared Claude session** for all chats, or **one session per chat**;
+6. saves `config.json` and, on macOS, installs a background service that starts at login.
 
 Run `bun setup.ts` again any time to change an answer; the phone stays linked.
 
 ## How it answers
 
-- Every chosen chat shares **one Claude session** that never ends. Batches
-  are answered one at a time, in the order they arrived, each labelled with
-  its chat, plus that chat's **last 24 hours** for context.
-- Each reply starts with a tag: `[send]` (clear, safe to go out) or `[draft]`
-  (you should look first). In drafts mode everything comes to you. In send
-  mode `[send]` replies go to the chat, with a copy in your own chat.
+- Batches are answered one at a time, in the order they arrived, each
+  labelled with its chat, plus that chat's **last 24 hours** for context.
+- Sessions never end. Either every chat shares **one Claude session**, or
+  each direct chat and group gets **its own** (`sessions` in config.json).
+- The session acts through three tools: `send_message` (a clear reply, goes
+  to the chat), `draft_message` (comes to you to review, with an optional
+  note), and `react` (an emoji on a numbered message). In drafts mode sends
+  become drafts and reactions become suggestions. Options are always drafts.
 - Nothing to answer ("thanks", 👍) gets no reply. In groups it only answers
   when you're addressed or asked something.
-- Lines starting `for you:` are notes to you and never go to the chat.
 
 ## Never misses a message
 
@@ -61,7 +63,7 @@ Run `bun setup.ts` again any time to change an answer; the phone stays linked.
 
 - `playbook.md` is the general behaviour. Put your own rules in
   `playbook.local.md` (not committed); it's appended after the playbook.
-  `{{OWNER}}` and `{{SAY}}` are filled in for you.
+  `{{OWNER}}` is filled in for you.
 - `config.json` (written by setup): `model`, `batchMs` (quiet wait before
   answering, default 60s), `port`, and `extraTools` for more Claude Code
   permissions, e.g. `"Bash(bun /path/to/wa-bridge/db.ts:*)"` for read-only
@@ -71,7 +73,8 @@ Run `bun setup.ts` again any time to change an answer; the phone stays linked.
 
 ## Guardrails
 
-- The session can only read files (Read, Grep, Glob), call `say.ts`, and
+- The session can only read files (Read, Grep, Glob), use the three WhatsApp
+  tools, and
   whatever you add in `extraTools`. Edits are blocked.
 - Linking through an unofficial WhatsApp client is against WhatsApp's terms;
   an account ban is possible. Use at your own risk.

@@ -13,6 +13,7 @@ import {
 } from "./shared";
 
 const SESSION_FILE = join(STATE_DIR, "session.json");
+const SESSIONS_FILE = join(STATE_DIR, "sessions.json");
 const SYSTEM_PROMPT_FILE = join(STATE_DIR, "system-prompt.md");
 const CONTEXT_WINDOW_MS = 24 * 60 * 60_000;
 const CONTEXT_MAX_LINES = 60;
@@ -26,20 +27,36 @@ export interface ChatContext {
 }
 
 /**
- * Every chat shares one Claude session that is resumed for good, one batch at a
- * time. If the CLI can't find it any more, a new one takes its place.
+ * Sessions are resumed for good, one batch at a time: one shared by every chat
+ * (state/session.json), or one per chat (state/sessions.json, keyed by chat).
+ * If the CLI can't find one any more, a new one takes its place.
  */
 interface SessionState {
   id: string;
   createdAt: string;
 }
 
-function readSession(): SessionState | null {
-  if (!existsSync(SESSION_FILE)) return null;
+function readJson<T>(file: string): T | null {
+  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(SESSION_FILE, "utf8")) as SessionState;
+    return JSON.parse(readFileSync(file, "utf8")) as T;
   } catch {
     return null;
+  }
+}
+
+function readSession(config: BridgeConfig, chat: ChatContext): SessionState | null {
+  if (config.sessions === "per-chat") return readJson<Record<string, SessionState>>(SESSIONS_FILE)?.[chat.key] ?? null;
+  return readJson<SessionState>(SESSION_FILE);
+}
+
+function saveSession(config: BridgeConfig, chat: ChatContext, state: SessionState): void {
+  if (config.sessions === "per-chat") {
+    const all = readJson<Record<string, SessionState>>(SESSIONS_FILE) ?? {};
+    all[chat.key] = state;
+    writeFileSync(SESSIONS_FILE, JSON.stringify(all, null, 2));
+  } else {
+    writeFileSync(SESSION_FILE, JSON.stringify(state));
   }
 }
 
@@ -115,7 +132,7 @@ export function buildPrompt(batch: HistoryEntry[], config: BridgeConfig, chat: C
   }
   lines.push(
     "",
-    `Earlier turns in this session may be about other chats; answer only these new messages, in this chat. Act only through the whatsapp tools (send_message, draft_message, react); this turn's final text is only a log.`,
+    `${config.sessions === "shared" ? "Earlier turns in this session may be about other chats; answer only these new messages, in this chat. " : ""}Act only through the whatsapp tools (send_message, draft_message, react); this turn's final text is only a log.`,
   );
   return lines.join("\n");
 }
@@ -126,7 +143,7 @@ export async function runSession(
   chat: ChatContext,
   options: { fresh?: boolean } = {},
 ): Promise<SessionResult> {
-  const previous = options.fresh ? null : readSession();
+  const previous = options.fresh ? null : readSession(config, chat);
   const result = await runOnce(batch, config, chat, previous, options);
   // A session the CLI can't find any more (pruned, different machine): start a new one.
   if (previous && result.exitCode !== 0 && /conversation|session/i.test(result.text)) {
@@ -151,7 +168,7 @@ async function runOnce(
     [
       "claude",
       "-p",
-      ...(previous ? ["--resume", previous.id] : ["--name", "[WHATSAPP BRIDGE]"]),
+      ...(previous ? ["--resume", previous.id] : ["--name", config.sessions === "per-chat" ? `[WHATSAPP] ${chat.name}` : "[WHATSAPP BRIDGE]"]),
       "--model",
       config.model,
       "--output-format",
@@ -199,7 +216,7 @@ async function runOnce(
   }
 
   if (sessionId && exitCode === 0 && !options.fresh && sessionId !== previous?.id) {
-    writeFileSync(SESSION_FILE, JSON.stringify({ id: sessionId, createdAt: new Date(startedAt).toISOString() } satisfies SessionState));
+    saveSession(config, chat, { id: sessionId, createdAt: new Date(startedAt).toISOString() });
   }
 
   const durationMs = Date.now() - startedAt;

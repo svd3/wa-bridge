@@ -31,6 +31,8 @@ export interface BridgeConfig {
   listen: ListenConfig;
   /** drafts: every reply goes to your own chat. send: clear replies go straight to the chat. */
   mode: "drafts" | "send";
+  /** shared: one session answers every chat. per-chat: each direct chat and group gets its own. */
+  sessions: "shared" | "per-chat";
   model: string;
   batchMs: number;
   port: number;
@@ -39,6 +41,7 @@ export interface BridgeConfig {
 }
 
 const DEFAULTS: Omit<BridgeConfig, "ownerName" | "workDir" | "listen" | "mode"> = {
+  sessions: "shared",
   model: "claude-opus-5-5",
   batchMs: 60_000,
   port: 7788,
