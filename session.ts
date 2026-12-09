@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TOOL_TOKEN } from "./say-server";
 import {
@@ -162,7 +162,10 @@ async function runOnce(
   ensureStateDirs();
   const startedAt = Date.now();
   const prompt = buildPrompt(batch, config, chat);
-  const logPath = join(RUNS_DIR, `${new Date(startedAt).toISOString().replace(/[:.]/g, "-")}.json`);
+  // Test runs log apart, so nothing can mistake them for real replies.
+  const logDir = options.fresh ? join(RUNS_DIR, "dry-run") : RUNS_DIR;
+  mkdirSync(logDir, { recursive: true });
+  const logPath = join(logDir, `${new Date(startedAt).toISOString().replace(/[:.]/g, "-")}.json`);
 
   const proc = Bun.spawn(
     [
@@ -184,8 +187,6 @@ async function runOnce(
       "Edit",
       "Write",
       "NotebookEdit",
-      "--add-dir",
-      BRIDGE_DIR,
     ],
     {
       cwd: config.workDir,

@@ -54,10 +54,17 @@ let reconnectDelay = 2_000;
 /** Ids of messages the bridge sent itself, so their echo isn't recorded as the owner's. */
 const ownSent = new Set<string>();
 
+/** Your own "message yourself" chat. WhatsApp refuses it at the phone address on accounts moved to hidden ids (lid). */
 function notesJid(): string {
-  const me = sock?.user?.id;
+  const user = sock?.user as { id?: string; lid?: string } | undefined;
+  const me = user?.lid ?? user?.id;
   if (!me) throw new Error("not connected yet");
   return jidNormalizedUser(me);
+}
+
+function ownAddresses(): string[] {
+  const user = sock?.user as { id?: string; lid?: string } | undefined;
+  return [user?.id, user?.lid].filter((v): v is string => Boolean(v)).map((j) => jidNormalizedUser(j));
 }
 
 async function send(jid: string, text: string): Promise<void> {
@@ -79,15 +86,21 @@ interface Incoming {
   remoteJid?: string;
   participant?: string;
 }
-interface DoneLine { id: string; at: string }
+/** A line per message: done (answered or skipped), or one failed attempt. */
+interface DoneLine { id: string; at: string; attempt?: true; detail?: string }
+const MAX_ATTEMPTS = 3;
 
 const readLines = <T>(file: string): T[] =>
   existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as T) : [];
 
 const seen = new Set(readLines<Incoming>(QUEUE).map((m) => m.id));
 
+function attemptsOf(id: string): number {
+  return readLines<DoneLine>(DONE).filter((d) => d.id === id && d.attempt).length;
+}
+
 function pendingByChat(): Map<string, Incoming[]> {
-  const done = new Set(readLines<DoneLine>(DONE).map((d) => d.id));
+  const done = new Set(readLines<DoneLine>(DONE).filter((d) => !d.attempt).map((d) => d.id));
   const out = new Map<string, Incoming[]>();
   for (const m of readLines<Incoming>(QUEUE)) {
     if (done.has(m.id)) continue;
@@ -101,6 +114,11 @@ function markDone(ids: string[]): void {
   appendFileSync(DONE, ids.map((id) => JSON.stringify({ id, at } satisfies DoneLine)).join("\n") + "\n");
 }
 
+function markAttempt(ids: string[], detail: string): void {
+  const at = new Date().toISOString();
+  appendFileSync(DONE, ids.map((id) => JSON.stringify({ id, at, attempt: true, detail } satisfies DoneLine)).join("\n") + "\n");
+}
+
 function rewrite(file: string, lines: unknown[]): void {
   writeFileSync(`${file}.tmp`, lines.map((l) => JSON.stringify(l)).join("\n") + (lines.length ? "\n" : ""));
   renameSync(`${file}.tmp`, file);
@@ -109,16 +127,20 @@ function rewrite(file: string, lines: unknown[]): void {
 function compact(): void {
   const cutoff = Date.now() - RETENTION_MS;
   const doneLines = readLines<DoneLine>(DONE);
-  const done = new Set(doneLines.map((d) => d.id));
+  const done = new Set(doneLines.filter((d) => !d.attempt).map((d) => d.id));
   const keep = readLines<Incoming>(QUEUE).filter((m) => !done.has(m.id) || Date.parse(m.at) >= cutoff);
   const kept = new Set(keep.map((m) => m.id));
   rewrite(QUEUE, keep);
   rewrite(DONE, doneLines.filter((d) => kept.has(d.id)));
   rewrite(HISTORY_FILE, readHistory().filter((e) => Date.parse(e.at) >= cutoff));
   let removed = 0;
-  for (const f of readdirSync(RUNS_DIR)) {
-    const p = join(RUNS_DIR, f);
-    if (statSync(p).mtimeMs < cutoff) { unlinkSync(p); removed += 1; }
+  for (const dir of [RUNS_DIR, join(RUNS_DIR, "dry-run")]) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      const p = join(dir, f);
+      const stat = statSync(p);
+      if (stat.isFile() && stat.mtimeMs < cutoff) { unlinkSync(p); removed += 1; }
+    }
   }
   log(`compacted: ${keep.length} queued kept, ${removed} run logs removed`);
 }
@@ -140,6 +162,12 @@ let current: RunState | null = null;
 const quote = (text: string): string => `"${text.length > 60 ? `${text.slice(0, 57)}…` : text}"`;
 const now = (): string => new Date().toISOString();
 
+/** Reply where the chat's latest message came from: WhatsApp may address a chat by phone or by hidden id. */
+function replyJid(): string {
+  const { batch } = run();
+  return batch[batch.length - 1].remoteJid ?? batch[batch.length - 1].chat;
+}
+
 function run(): RunState {
   if (!current) throw new Error("no batch in progress");
   return current;
@@ -156,7 +184,7 @@ async function sendReply(text: string): Promise<string> {
   const { chat } = run();
   if (config.mode === "drafts") return `${await draft(text)} (drafts mode: nothing is sent directly)`;
   if (isOption(text)) return `${await draft(text)} (options are always drafts)`;
-  await send(chat.key, text);
+  await send(replyJid(), text);
   appendHistory({ at: now(), who: "claude", text, chat: chat.key });
   await send(notesJid(), `↪ ${chat.name} [sent]\n${text}`);
   return "sent";
@@ -211,25 +239,43 @@ async function runBatch(batch: Incoming[]): Promise<void> {
   const first = batch[0];
   const chat: ChatContext = { key: first.chat, name: first.chatName, isGroup: first.isGroup };
   const entries: HistoryEntry[] = batch.map((m, i) => ({ at: m.at, who: "sender", text: m.text, chat: m.chat, name: m.fromName, ref: i + 1 }));
+  const ids = batch.map((m) => m.id);
   tools.reset();
   current = { chat, batch };
   log(`starting session for ${chat.name}: ${batch.length} message(s)`);
+  let failure: string | null = null;
   try {
     const result = await runSession(entries, config, chat);
     const t = tools.tally();
     const skipped = !tools.acted() && /^\s*\[skip\]/.test(result.text);
     log(`${chat.name}: session ${result.resumed ? "resumed" : "new"}, ${Math.round(result.durationMs / 1000)}s, api-equiv $${result.costUsd ?? "?"}, sent ${t.sent}, drafted ${t.drafted}, reacted ${t.reacted}${skipped ? ", skipped" : ""}, log ${result.logPath}`);
-    if (!tools.acted() && !skipped) {
-      const fallback = result.text.trim() || `(session exited ${result.exitCode} with no output; see ${result.logPath})`;
+    if (result.exitCode !== 0 && !tools.acted()) {
+      failure = `session exited ${result.exitCode}`;
+    } else if (!tools.acted() && !skipped) {
+      const fallback = result.text.trim() || `(session gave no output; see ${result.logPath})`;
       await send(notesJid(), `↪ ${chat.name} [bridge fallback: the session used no tool]\n${fallback}`);
     }
   } catch (error) {
-    log("session failed:", error);
-    await send(notesJid(), `↪ ${chat.name}\n[bridge error] ${error instanceof Error ? error.message : String(error)}`).catch(() => undefined);
+    failure = error instanceof Error ? error.message : String(error);
+    log(`${chat.name}: batch failed: ${failure}`);
   } finally {
     current = null;
-    markDone(batch.map((m) => m.id));
   }
+
+  if (!failure) {
+    markDone(ids);
+    return;
+  }
+  markAttempt(ids, failure);
+  const attempts = Math.max(...ids.map(attemptsOf));
+  if (attempts < MAX_ATTEMPTS) {
+    log(`${chat.name}: will retry (attempt ${attempts} of ${MAX_ATTEMPTS} failed)`);
+    schedule(chat.key, Date.now());
+    return;
+  }
+  markDone(ids);
+  log(`${chat.name}: gave up after ${MAX_ATTEMPTS} attempts: ${failure}`);
+  await send(notesJid(), `↪ ${chat.name} [bridge gave up after ${MAX_ATTEMPTS} tries: ${failure}]\n${batch.map((m) => `${m.fromName}: ${m.text}`).join("\n")}`).catch(() => undefined);
 }
 
 // ─── message handling ───────────────────────────────────────────────
@@ -260,7 +306,7 @@ function onMessage(message: WAMessage): void {
   // A direct chat may be addressed by its hidden id (@lid); the phone address is what WA_LISTEN names.
   const chatKeys = isGroup ? [remote] : [key.senderPn, remote].filter((v): v is string => Boolean(v)).map((j) => jidNormalizedUser(j));
   const chat = chatKeys[0];
-  if (!isGroup && sock?.user?.id && chatKeys.includes(jidNormalizedUser(sock.user.id))) return; // the notes chat
+  if (!isGroup && chatKeys.some((k) => ownAddresses().includes(k))) return; // the notes chat
   if (!listens(config.listen, chatKeys, isGroup)) return;
 
   const ts = Number(message.messageTimestamp ?? Date.now() / 1000);
