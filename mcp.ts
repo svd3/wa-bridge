@@ -9,12 +9,13 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 
 const port = Number(process.env.WA_BRIDGE_PORT ?? 7788);
+const token = process.env.WA_BRIDGE_TOKEN ?? "";
 
 async function call(action: string, body: Record<string, unknown>): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/${action}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
     });
     const text = await res.text();

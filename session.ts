@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { TOOL_TOKEN } from "./say-server";
 import {
   BRIDGE_DIR,
   RUNS_DIR,
@@ -63,7 +64,7 @@ function allowedTools(config: BridgeConfig): string[] {
 function mcpConfig(config: BridgeConfig): string {
   return JSON.stringify({
     mcpServers: {
-      whatsapp: { command: process.execPath, args: [join(BRIDGE_DIR, "mcp.ts")], env: { WA_BRIDGE_PORT: String(config.port) } },
+      whatsapp: { command: process.execPath, args: [join(BRIDGE_DIR, "mcp.ts")], env: { WA_BRIDGE_PORT: String(config.port), WA_BRIDGE_TOKEN: TOOL_TOKEN } },
     },
   });
 }

@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto";
+
 /**
  * Local HTTP endpoint behind the session's MCP tools (mcp.ts). Whoever holds
  * the WhatsApp link (listen.ts) or stands in for it (dry-run.ts) provides the
@@ -5,7 +7,16 @@
  *   POST /send  {text}
  *   POST /draft {text, note?}
  *   POST /react {ref, emoji}
+ * Every request must carry this process's TOOL_TOKEN (handed to mcp.ts in its
+ * MCP config), so a web page or another program can't act through the port.
  */
+export const TOOL_TOKEN = crypto.randomUUID();
+const EXPECTED = Buffer.from(`Bearer ${TOOL_TOKEN}`);
+
+function authorized(header: string | null): boolean {
+  const got = Buffer.from(header ?? "");
+  return got.length === EXPECTED.length && timingSafeEqual(got, EXPECTED);
+}
 export interface Actions {
   send: (text: string) => Promise<string>;
   draft: (text: string, note?: string) => Promise<string>;
@@ -34,6 +45,13 @@ export function startToolServer(port: number, actions: Actions): ToolServer {
     async fetch(request) {
       const action = new URL(request.url).pathname.slice(1);
       if (request.method !== "POST") return new Response("not found", { status: 404 });
+      if (
+        !authorized(request.headers.get("authorization")) ||
+        request.headers.has("origin") ||
+        !request.headers.get("content-type")?.startsWith("application/json")
+      ) {
+        return new Response("forbidden", { status: 403 });
+      }
       const body = (await request.json().catch(() => ({}))) as { text?: string; note?: string; ref?: number; emoji?: string };
       try {
         if (action === "send" && body.text?.trim()) {
