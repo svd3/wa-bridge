@@ -1,0 +1,8 @@
+node_modules/
+auth/
+state/
+.env
+auth.loggedout-*/
+playbook.local.md
+config.json
+auth.old-*/

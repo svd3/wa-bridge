@@ -1,0 +1,327 @@
+#!/usr/bin/env bun
+/**
+ * WhatsApp → Claude Code bridge.
+ *
+ * Links to your WhatsApp as a companion device (setup.ts does the QR scan and
+ * writes config.json). Messages from the chosen chats are batched per chat for
+ * a short quiet period, then handed one batch at a time, in order, to a single
+ * long-running Claude Code session. The session answers through say.ts: to
+ * your own "message yourself" chat, or, in send mode, straight to the chat
+ * when the reply is clear.
+ *
+ * Nothing is lost across a crash, restart or sleep:
+ * 1. Every message is appended to state/queue.jsonl before anything else, and
+ *    a batch is marked in state/done.log only after its run; startup replays
+ *    whatever is queued but not done.
+ * 2. Messages WhatsApp delivers on reconnect (sent while offline) are taken
+ *    like live ones, back to the last sync time; ids already queued are skipped.
+ * 3. A wake from sleep drops the connection and opens a fresh one.
+ */
+import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runSession, type ChatContext } from "./session";
+import { startSayServer } from "./say-server";
+import { routeForMessage, routeForRun, stripTag, type Route } from "./route";
+import { BRIDGE_DIR, HISTORY_FILE, RUNS_DIR, STATE_DIR, appendHistory, ensureStateDirs, isConfigured, listens, loadConfig, readHistory, type HistoryEntry } from "./shared";
+import { DisconnectReason, chatName as knownChatName, createSocket, fetchGroups, isGroupJid, isIgnoredJid, jidNormalizedUser, printQr, type Socket, type WAMessage } from "./wa";
+
+if (!isConfigured()) {
+  if (!process.stdin.isTTY) {
+    console.error("wa-bridge is not set up yet. Run `bun setup.ts` in a terminal.");
+    process.exit(1);
+  }
+  const setup = Bun.spawn(["bun", `${BRIDGE_DIR}/setup.ts`, "--no-start"], { stdio: ["inherit", "inherit", "inherit"] });
+  if ((await setup.exited) !== 0 || !isConfigured()) process.exit(1);
+}
+
+const config = loadConfig();
+const log = (...parts: unknown[]): void => console.error(`[wa-bridge ${new Date().toLocaleString()}]`, ...parts);
+
+const QUEUE = join(STATE_DIR, "queue.jsonl");
+const DONE = join(STATE_DIR, "done.log");
+const SYNC = join(STATE_DIR, "last-sync.json");
+const RETENTION_MS = 7 * 24 * 60 * 60_000;
+const COMPACT_EVERY_MS = 6 * 60 * 60_000;
+const SYNC_EVERY_MS = 60_000;
+const SYNC_OVERLAP_S = 600;
+const TICK_MS = 30_000;
+const SLEEP_GAP_MS = 90_000;
+
+ensureStateDirs();
+
+let sock: Socket | null = null;
+let connected = false;
+let reconnectDelay = 2_000;
+/** Ids of messages the bridge sent itself, so their echo isn't recorded as the owner's. */
+const ownSent = new Set<string>();
+
+function notesJid(): string {
+  const me = sock?.user?.id;
+  if (!me) throw new Error("not connected yet");
+  return jidNormalizedUser(me);
+}
+
+async function send(jid: string, text: string): Promise<void> {
+  if (!sock) throw new Error("WhatsApp not connected");
+  const sent = await sock.sendMessage(jid, { text });
+  if (sent?.key.id) ownSent.add(sent.key.id);
+}
+
+// ─── write-ahead log ────────────────────────────────────────────────
+interface Incoming {
+  id: string;
+  chat: string;
+  chatName: string;
+  isGroup: boolean;
+  fromName: string;
+  text: string;
+  at: string;
+}
+interface DoneLine { id: string; at: string }
+
+const readLines = <T>(file: string): T[] =>
+  existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as T) : [];
+
+const seen = new Set(readLines<Incoming>(QUEUE).map((m) => m.id));
+
+function pendingByChat(): Map<string, Incoming[]> {
+  const done = new Set(readLines<DoneLine>(DONE).map((d) => d.id));
+  const out = new Map<string, Incoming[]>();
+  for (const m of readLines<Incoming>(QUEUE)) {
+    if (done.has(m.id)) continue;
+    out.set(m.chat, [...(out.get(m.chat) ?? []), m]);
+  }
+  return out;
+}
+
+function markDone(ids: string[]): void {
+  const at = new Date().toISOString();
+  appendFileSync(DONE, ids.map((id) => JSON.stringify({ id, at } satisfies DoneLine)).join("\n") + "\n");
+}
+
+function rewrite(file: string, lines: unknown[]): void {
+  writeFileSync(`${file}.tmp`, lines.map((l) => JSON.stringify(l)).join("\n") + (lines.length ? "\n" : ""));
+  renameSync(`${file}.tmp`, file);
+}
+
+function compact(): void {
+  const cutoff = Date.now() - RETENTION_MS;
+  const doneLines = readLines<DoneLine>(DONE);
+  const done = new Set(doneLines.map((d) => d.id));
+  const keep = readLines<Incoming>(QUEUE).filter((m) => !done.has(m.id) || Date.parse(m.at) >= cutoff);
+  const kept = new Set(keep.map((m) => m.id));
+  rewrite(QUEUE, keep);
+  rewrite(DONE, doneLines.filter((d) => kept.has(d.id)));
+  rewrite(HISTORY_FILE, readHistory().filter((e) => Date.parse(e.at) >= cutoff));
+  let removed = 0;
+  for (const f of readdirSync(RUNS_DIR)) {
+    const p = join(RUNS_DIR, f);
+    if (statSync(p).mtimeMs < cutoff) { unlinkSync(p); removed += 1; }
+  }
+  log(`compacted: ${keep.length} queued kept, ${removed} run logs removed`);
+}
+
+// ─── last sync: messages older than this are history, not new ──────
+const readSync = (): number | null => (existsSync(SYNC) ? (JSON.parse(readFileSync(SYNC, "utf8")) as { ts: number }).ts : null);
+const writeSync = (): void => {
+  const ts = Date.now() / 1000;
+  writeFileSync(SYNC, JSON.stringify({ ts, at: new Date(ts * 1000).toISOString() }));
+};
+// Fixed at startup: a socket that silently died mid-run can't have moved it past what it missed.
+const syncFloor = (readSync() ?? Date.now() / 1000) - SYNC_OVERLAP_S;
+const oldestAccepted = (): number => Math.max(syncFloor, (Date.now() - RETENTION_MS + 60 * 60_000) / 1000);
+
+// ─── routing ────────────────────────────────────────────────────────
+interface RunState { chat: ChatContext; route: Route | null }
+let current: RunState | null = null;
+
+async function deliver(text: string): Promise<void> {
+  if (!current) throw new Error("no run in progress");
+  const { chat } = current;
+  if (current.route === null) current.route = routeForRun(text, config.mode === "send");
+  if (routeForMessage(current.route, text) === "notes") {
+    await send(notesJid(), `↪ ${chat.name}\n${text}`);
+    appendHistory({ at: new Date().toISOString(), who: "claude", text, chat: chat.key });
+    return;
+  }
+  const clean = stripTag(text);
+  await send(chat.key, clean);
+  appendHistory({ at: new Date().toISOString(), who: "claude", text: clean, chat: chat.key });
+  await send(notesJid(), `↪ ${chat.name} [sent]\n${clean}`);
+}
+
+const sayServer = startSayServer(config.port, deliver);
+
+// ─── batching: per chat, one run at a time ──────────────────────────
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const ready = new Set<string>();
+let running = false;
+
+function schedule(chat: string, lastAt: number): void {
+  const existing = timers.get(chat);
+  if (existing) clearTimeout(existing);
+  const wait = Math.max(0, lastAt + config.batchMs - Date.now());
+  timers.set(chat, setTimeout(() => { timers.delete(chat); ready.add(chat); void work(); }, wait));
+}
+
+async function work(): Promise<void> {
+  if (running || !connected) return;
+  running = true;
+  try {
+    for (const chat of ready) {
+      ready.delete(chat);
+      const batch = pendingByChat().get(chat);
+      if (batch?.length) await runBatch(batch);
+    }
+  } finally {
+    running = false;
+  }
+  if (ready.size > 0 && connected) void work();
+}
+
+async function runBatch(batch: Incoming[]): Promise<void> {
+  const first = batch[0];
+  const chat: ChatContext = { key: first.chat, name: first.chatName, isGroup: first.isGroup };
+  const entries: HistoryEntry[] = batch.map((m) => ({ at: m.at, who: "sender", text: m.text, chat: m.chat, name: m.fromName }));
+  sayServer.reset();
+  current = { chat, route: null };
+  log(`starting session for ${chat.name}: ${batch.length} message(s)`);
+  try {
+    const result = await runSession(entries, config, chat);
+    log(`${chat.name}: session ${result.resumed ? "resumed" : "new"}, ${Math.round(result.durationMs / 1000)}s, api-equiv $${result.costUsd ?? "?"}, said ${sayServer.count()}, decision=${sayServer.decision() ?? (/^\s*\[skip\]/.test(result.text) ? "skip" : "none")}, log ${result.logPath}`);
+    const skipped = sayServer.count() === 0 && /^\s*\[skip\]/.test(result.text);
+    if (sayServer.count() === 0 && !skipped) {
+      const fallback = result.text.trim() || `(session exited ${result.exitCode} with no output; see ${result.logPath})`;
+      await send(notesJid(), `↪ ${chat.name}\n[bridge fallback, session did not call say]\n${fallback}`);
+    }
+  } catch (error) {
+    log("session failed:", error);
+    await send(notesJid(), `↪ ${chat.name}\n[bridge error] ${error instanceof Error ? error.message : String(error)}`).catch(() => undefined);
+  } finally {
+    current = null;
+    markDone(batch.map((m) => m.id));
+  }
+}
+
+// ─── message handling ───────────────────────────────────────────────
+function textOf(message: WAMessage): string | null {
+  const m = message.message;
+  if (!m) return null;
+  if (m.conversation) return m.conversation;
+  if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
+  if (m.imageMessage) return `[image] ${m.imageMessage.caption ?? ""}`.trim();
+  if (m.videoMessage) return `[video] ${m.videoMessage.caption ?? ""}`.trim();
+  if (m.documentMessage) return `[file] ${m.documentMessage.fileName ?? ""}`.trim();
+  if (m.audioMessage) return "[voice note]";
+  if (m.stickerMessage) return "[sticker]";
+  return null;
+}
+
+interface Key { remoteJid?: string | null; senderPn?: string | null; participant?: string | null; participantPn?: string | null; fromMe?: boolean | null; id?: string | null }
+
+function onMessage(message: WAMessage): void {
+  const key = message.key as Key;
+  const remote = key.remoteJid ?? "";
+  if (isIgnoredJid(remote)) return;
+  if (key.id && ownSent.has(key.id)) return;
+  const text = textOf(message);
+  if (!text) return;
+
+  const isGroup = isGroupJid(remote);
+  // A direct chat may be addressed by its hidden id (@lid); the phone address is what WA_LISTEN names.
+  const chatKeys = isGroup ? [remote] : [key.senderPn, remote].filter((v): v is string => Boolean(v)).map((j) => jidNormalizedUser(j));
+  const chat = chatKeys[0];
+  if (!isGroup && sock?.user?.id && chatKeys.includes(jidNormalizedUser(sock.user.id))) return; // the notes chat
+  if (!listens(config.listen, chatKeys, isGroup)) return;
+
+  const ts = Number(message.messageTimestamp ?? Date.now() / 1000);
+  const at = new Date(ts * 1000).toISOString();
+  if (key.fromMe) {
+    appendHistory({ at, who: "me", text, chat, name: config.ownerName });
+    return;
+  }
+  const id = key.id ?? `${chat}:${ts}`;
+  if (seen.has(id) || ts < oldestAccepted()) return;
+
+  const chosen = config.listen.chats.find((c) => chatKeys.includes(c.jid))?.name;
+  const chatName = chosen ?? knownChatName(chat) ?? (isGroup ? "a group" : (message.pushName ?? chat.split("@")[0]));
+  const fromNumber = (key.participantPn ?? key.participant ?? chat).split("@")[0];
+  const fromName = isGroup ? (message.pushName ?? fromNumber) : chatName;
+  const incoming: Incoming = { id, chat, chatName, isGroup, fromName, text, at };
+
+  appendFileSync(QUEUE, JSON.stringify(incoming) + "\n"); // on disk before anything else
+  seen.add(id);
+  appendHistory({ at, who: "sender", text, chat, name: fromName });
+  log(`queued from ${chatName}${isGroup ? ` (${fromName})` : ""}: ${text.slice(0, 60)}`);
+  schedule(chat, Date.now());
+}
+
+// ─── connection ─────────────────────────────────────────────────────
+async function connect(): Promise<void> {
+  const socket = await createSocket((qr) => {
+    log("WhatsApp wants the phone linked again. Run `bun setup.ts` in a terminal, or scan this:");
+    printQr(qr);
+  });
+  sock = socket;
+
+  socket.ev.on("connection.update", (update) => {
+    if (sock !== socket) return; // a replaced socket's late events
+    if (update.connection === "open") {
+      connected = true;
+      reconnectDelay = 2_000;
+      writeSync();
+      void fetchGroups(socket).catch(() => undefined);
+      const l = config.listen;
+      const listen = [l.allDms && "all direct chats", l.allGroups && "all groups", ...l.chats.map((c) => c.name)].filter(Boolean).join(", ");
+      log(`connected as ${socket.user?.id}; mode ${config.mode}; notes → ${notesJid()}; listening to ${listen}; say server on :${config.port}`);
+      void work();
+    }
+    if (update.connection === "close") {
+      connected = false;
+      const code = (update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        log("logged out by WhatsApp. Run `bun setup.ts` to link the phone again.");
+        process.exit(1);
+      }
+      log(`connection closed (${code ?? "unknown"}); reconnecting in ${reconnectDelay / 1000}s`);
+      setTimeout(() => void connect(), reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 60_000);
+    }
+  });
+
+  socket.ev.on("messages.upsert", ({ messages, type }) => {
+    if (sock !== socket) return;
+    // "append" carries messages that arrived while this device was offline.
+    if (type !== "notify" && type !== "append") return;
+    for (const message of messages) onMessage(message);
+  });
+}
+
+process.on("SIGINT", () => {
+  sayServer.stop();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  sayServer.stop();
+  process.exit(0);
+});
+
+compact();
+setInterval(() => { try { compact(); } catch (error) { log("compact failed:", error); } }, COMPACT_EVERY_MS);
+setInterval(() => { if (connected) writeSync(); }, SYNC_EVERY_MS);
+
+let lastTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const gap = now - lastTick;
+  lastTick = now;
+  if (gap > SLEEP_GAP_MS && sock) {
+    log(`woke after ${Math.round(gap / 1000)}s asleep; reconnecting`);
+    sock.end(new Error("woke from sleep"));
+  }
+}, TICK_MS);
+
+// Replay anything queued before a restart, keeping each chat's quiet period.
+for (const [chat, batch] of pendingByChat()) schedule(chat, Date.parse(batch[batch.length - 1].at));
+
+await connect();
