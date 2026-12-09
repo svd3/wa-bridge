@@ -327,7 +327,7 @@ function onMessage(message: WAMessage): void {
   appendFileSync(QUEUE, JSON.stringify(incoming) + "\n"); // on disk before anything else
   seen.add(id);
   appendHistory({ at, who: "sender", text, chat, name: fromName });
-  log(`queued from ${chatName}${isGroup ? ` (${fromName})` : ""}: ${text.slice(0, 60)}`);
+  log(`queued from ${chatName}${isGroup ? ` (${fromName})` : ""}: ${text.slice(0, 256)}`);
   schedule(chat, Date.now());
 }
 
