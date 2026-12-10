@@ -75,7 +75,11 @@ Run `bun setup.ts` again any time to change an answer; the phone stays linked.
 
 - The session can only read files (Read, Grep, Glob), use the three WhatsApp
   tools, and
-  whatever you add in `extraTools`. Edits are blocked.
+  whatever you add in `extraTools`. Edits are blocked. Permissions saved in
+  your own Claude Code settings (`~/.claude/settings.json`, the work folder's
+  `settings.local.json`) are not loaded, so an "allow all Bash" rule there
+  doesn't reach the session. A `.claude/settings.json` committed in the work
+  folder is still read.
 - The session's only MCP server is the bridge's own, unless `extraTools` names
   a tool from another one (e.g. `"mcp__claude_ai_Notion__notion-search"`).
   Then the servers you have set up for Claude Code load as well, and only the

@@ -189,6 +189,10 @@ async function runOnce(
       "--mcp-config",
       mcpConfig(config),
       ...(usesOtherServers(config) ? [] : ["--strict-mcp-config"]),
+      // The owner's saved permissions (user and local settings, often "allow all Bash") must not widen
+      // what a WhatsApp message can reach. Project settings stay: they carry the work folder's CLAUDE.md.
+      "--setting-sources",
+      "project",
       "--allowedTools",
       ...allowedTools(config),
       "--disallowedTools",
