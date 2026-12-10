@@ -292,7 +292,18 @@ function textOf(message: WAMessage): string | null {
   return null;
 }
 
-interface Key { remoteJid?: string | null; senderPn?: string | null; participant?: string | null; participantPn?: string | null; fromMe?: boolean | null; id?: string | null }
+interface Key { remoteJid?: string | null; remoteJidAlt?: string | null; participant?: string | null; participantAlt?: string | null; fromMe?: boolean | null; id?: string | null }
+
+/**
+ * WhatsApp names a person by phone address, by hidden id (@lid), or both: one in the key's main
+ * field and the other in its "Alt" field, in either order. The phone address goes first, because
+ * that is what config.json and the history are keyed by.
+ */
+const isPhoneJid = (jid: string): boolean => jid.endsWith("@s.whatsapp.net");
+function phoneFirst(...jids: (string | null | undefined)[]): string[] {
+  const all = [...new Set(jids.filter((v): v is string => Boolean(v)).map((j) => jidNormalizedUser(j)))];
+  return [...all.filter(isPhoneJid), ...all.filter((j) => !isPhoneJid(j))];
+}
 
 function onMessage(message: WAMessage): void {
   const key = message.key as Key;
@@ -303,8 +314,7 @@ function onMessage(message: WAMessage): void {
   if (!text) return;
 
   const isGroup = isGroupJid(remote);
-  // A direct chat may be addressed by its hidden id (@lid); the phone address is what WA_LISTEN names.
-  const chatKeys = isGroup ? [remote] : [key.senderPn, remote].filter((v): v is string => Boolean(v)).map((j) => jidNormalizedUser(j));
+  const chatKeys = isGroup ? [remote] : phoneFirst(key.remoteJidAlt, remote);
   const chat = chatKeys[0];
   if (!isGroup && chatKeys.some((k) => ownAddresses().includes(k))) return; // the notes chat
   if (!listens(config.listen, chatKeys, isGroup)) return;
@@ -320,7 +330,7 @@ function onMessage(message: WAMessage): void {
 
   const chosen = config.listen.chats.find((c) => chatKeys.includes(c.jid))?.name;
   const chatName = chosen ?? knownChatName(chat) ?? (isGroup ? "a group" : (message.pushName ?? chat.split("@")[0]));
-  const fromNumber = (key.participantPn ?? key.participant ?? chat).split("@")[0];
+  const fromNumber = (phoneFirst(key.participantAlt, key.participant)[0] ?? chat).split("@")[0];
   const fromName = isGroup ? (message.pushName ?? fromNumber) : chatName;
   const incoming: Incoming = { id, chat, chatName, isGroup, fromName, text, at, remoteJid: remote, participant: key.participant ?? undefined };
 

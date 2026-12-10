@@ -22,7 +22,6 @@ export async function createSocket(onQr: (qr: string) => void): Promise<Socket> 
     version,
     auth: state,
     logger: refusalLogger,
-    printQRInTerminal: false,
     browser: ["wa-bridge", "Desktop", "1.0"],
     syncFullHistory: false,
     markOnlineOnConnect: false,
@@ -100,10 +99,12 @@ function trackChats(sock: Socket): void {
     for (const c of contacts ?? []) note(c.id, c.notify ?? c.name, 0);
     for (const c of list ?? []) note(c.id, c.name, Number(c.conversationTimestamp ?? 0));
   });
-  sock.ev.on("contacts.upsert", (list) => { for (const c of list) note(c.id, c.notify ?? c.name, 0); });
+  // A contact's id may be a hidden id (@lid); its phone address, when known, is what a chat is chosen by.
+  sock.ev.on("contacts.upsert", (list) => { for (const c of list) note(c.phoneNumber ?? c.id, c.notify ?? c.name, 0); });
   sock.ev.on("messages.upsert", ({ messages }) => {
     for (const m of messages) {
-      const jid = m.key.remoteJid;
+      const alt = m.key.remoteJidAlt;
+      const jid = alt?.endsWith("@s.whatsapp.net") ? alt : m.key.remoteJid;
       // In a group the sender's name is not the chat's name.
       const name = jid && !isGroupJid(jid) && !m.key.fromMe ? m.pushName : undefined;
       note(jid, name, Number(m.messageTimestamp ?? 0));
