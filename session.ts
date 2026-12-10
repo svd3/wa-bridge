@@ -77,7 +77,15 @@ function allowedTools(config: BridgeConfig): string[] {
   return ["Read", "Grep", "Glob", ...WHATSAPP_TOOLS, ...config.extraTools];
 }
 
-/** The session's only MCP server: the WhatsApp tools in mcp.ts. */
+/**
+ * The session's MCP servers. Normally only the WhatsApp tools in mcp.ts. If the owner allowed a tool
+ * from another server in `extraTools` (say a Notion connector's search), the servers they have set up
+ * for Claude Code load too; only the tools named in `extraTools` can be called on them.
+ */
+const usesOtherServers = (config: BridgeConfig): boolean =>
+  config.extraTools.some((t) => t.startsWith("mcp__") && !t.startsWith("mcp__whatsapp__"));
+
+/** The WhatsApp tools in mcp.ts. */
 function mcpConfig(config: BridgeConfig): string {
   return JSON.stringify({
     mcpServers: {
@@ -180,7 +188,7 @@ async function runOnce(
       writeSystemPrompt(config),
       "--mcp-config",
       mcpConfig(config),
-      "--strict-mcp-config",
+      ...(usesOtherServers(config) ? [] : ["--strict-mcp-config"]),
       "--allowedTools",
       ...allowedTools(config),
       "--disallowedTools",

@@ -76,6 +76,10 @@ Run `bun setup.ts` again any time to change an answer; the phone stays linked.
 - The session can only read files (Read, Grep, Glob), use the three WhatsApp
   tools, and
   whatever you add in `extraTools`. Edits are blocked.
+- The session's only MCP server is the bridge's own, unless `extraTools` names
+  a tool from another one (e.g. `"mcp__claude_ai_Notion__notion-search"`).
+  Then the servers you have set up for Claude Code load as well, and only the
+  tools you named can be called on them.
 - Linking through an unofficial WhatsApp client is against WhatsApp's terms;
   an account ban is possible. Use at your own risk.
 - Each batch is a Claude Code turn and counts toward your plan's usage.
